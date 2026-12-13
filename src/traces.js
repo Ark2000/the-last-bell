@@ -1,4 +1,22 @@
-import * as T from 'three'
+import * as T from 'three/webgpu'
+import {
+  Fn,
+  instancedBufferAttribute,
+  texture,
+  uv,
+  positionLocal,
+  cameraViewMatrix,
+  vec2,
+  vec3,
+  vec4,
+  float,
+  sin,
+  cos,
+  max,
+  mix,
+  step,
+  smoothstep,
+} from 'three/tsl'
 import {canvas,type} from './art.js'
 import {random} from './space.js'
 
@@ -35,40 +53,49 @@ function sole(){
 }
 export class Traces{
   constructor(w){
-    const g=new T.InstancedBufferGeometry().copy(new T.PlaneGeometry(.177,.327))
-    this.N=g.instanceCount=40
-    this.position=new T.InstancedBufferAttribute(new Float32Array(this.N*4),4)
-    this.birth=new T.InstancedBufferAttribute(new Float32Array(this.N*2),2)
-    g.setAttribute('foot',this.position);g.setAttribute('born',this.birth)
-    const m=new T.ShaderMaterial({
-      uniforms:{t:w.renderer.common.time,spot:w.renderer.common.flashlight,ink:{value:sole()}},
-      transparent:true,depthWrite:false,
-      vertexShader:`
-      uniform float t;
-      attribute vec4 foot;
-      attribute vec2 born;
-      varying vec2 st;
-      varying float a;
-      void main(){
-        vec2 p=position.xy;
-        vec2 forward=vec2(sin(foot.w),cos(foot.w));
-        vec2 coord=foot.xz+forward*p.y+vec2(-forward.y,forward.x)*p.x;
-        vec4 v=viewMatrix*vec4(coord.x,foot.y,coord.y,1.);
-        float age=t-born.x;
-        a=smoothstep(0.,.087,age)*(1.-smoothstep(15.,30.,age))*(1.-smoothstep(7.,13.,-v.z));
-        st=vec2(born.y>0.?uv.x:1.-uv.x,uv.y);
-        gl_Position=projectionMatrix*v;
-      }`,
-      fragmentShader:`
-      varying vec2 st; varying float a;
-      uniform sampler2D ink;uniform float spot;
-      void main(){
-        float wet=texture2D(ink,st).a;
-        float edge=max(0.,texture2D(ink,st+vec2(.023,.016)).a-wet*.88);
-        gl_FragColor=vec4(vec3(.012,.018,.017)+vec3(.136,.181,.19)*edge*(.42+spot),a*(wet*.62+edge*.55));
-      }`
+    const g = new T.InstancedBufferGeometry().copy(new T.PlaneGeometry(0.177, 0.327))
+    this.N = g.instanceCount = 40
+    this.position = new T.InstancedBufferAttribute(new Float32Array(this.N * 4), 4)
+    this.birth = new T.InstancedBufferAttribute(new Float32Array(this.N * 2), 2)
+    g.setAttribute('foot', this.position)
+    g.setAttribute('born', this.birth)
+
+    const aFoot = instancedBufferAttribute(this.position)
+    const aBorn = instancedBufferAttribute(this.birth)
+    const uTime = w.renderer.common.time
+    const uSpot = w.renderer.common.flashlight
+    const inkTex = sole()
+
+    const worldPos = Fn(() => {
+      const p = positionLocal.xy
+      const fwd = vec2(sin(aFoot.w), cos(aFoot.w))
+      const coord = aFoot.xz.add(fwd.mul(p.y)).add(vec2(fwd.y.negate(), fwd.x).mul(p.x))
+      return vec3(coord.x, aFoot.y, coord.y)
     })
-    this.mesh=new T.Mesh(g,m);this.mesh.frustumCulled=false;this.mesh.renderOrder=1
+
+    const m = new T.MeshBasicNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      side: T.DoubleSide,
+    })
+    m.positionNode = worldPos()
+    m.colorNode = Fn(() => {
+      const wp = worldPos()
+      const vz = cameraViewMatrix.mul(vec4(wp, 1.0)).z.negate()
+      const age = uTime.sub(aBorn.x)
+      const a = smoothstep(0.0, 0.087, age)
+        .mul(float(1.0).sub(smoothstep(15.0, 30.0, age)))
+        .mul(float(1.0).sub(smoothstep(7.0, 13.0, vz)))
+      const st = vec2(mix(float(1.0).sub(uv().x), uv().x, step(0.0, aBorn.y)), uv().y)
+      const wet = texture(inkTex, st).a
+      const edge = max(float(0.0), texture(inkTex, st.add(vec2(0.023, 0.016))).a.sub(wet.mul(0.88)))
+      const col = vec3(0.012, 0.018, 0.017).add(vec3(0.136, 0.181, 0.19).mul(edge).mul(uSpot.add(0.42)))
+      return vec4(col, a.mul(wet.mul(0.62).add(edge.mul(0.55))))
+    })()
+    this.mesh = new T.Mesh(g, m)
+    this.mesh.frustumCulled = false
+    this.mesh.renderOrder = 1
     w.scene.add(this.mesh)
     this.clear()
   }

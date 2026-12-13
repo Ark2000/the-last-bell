@@ -18,7 +18,7 @@ export default {
   css: ['src/style.css'],
   out: 'index.html',
   testOut: 'checks/test.html',
-  target: ['es2020'],
+  target: ['chrome113', 'safari17', 'firefox121'],
   // Voice recordings ship as inert <script type="application/wfe-asset"> blocks after the bundle and are
   // decoded off-thread on demand (AssetManager → AudioEngine context), never as JS string literals.
   assets: [{ dir: 'assets', match: /\.mp3$/, idPrefix: 'voice/', prio: 1 }],
@@ -37,7 +37,7 @@ export default {
     'node_modules/@fontsource/lxgw-wenkai-tc/LICENSE',
   ],
   csp: true,
-  budgets: { html: 2.5 * MB },
+  budgets: { html: 3.5 * MB },
   esbuild: { plugins: [noGltf] },
   verify: { noTestHooks: /window\.(?:qa|QA|inspectSchool|runJourney|game|live)\s*=/ },
 }

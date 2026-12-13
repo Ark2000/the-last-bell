@@ -16,7 +16,7 @@
 function fail(e){
   const t=document.getElementById('error'),msg=String(e?.message||e)
   t.hidden=false
-  const help=/WebGL|graphics context/i.test(msg)?'這個遊戲需要 WebGL 2。請在支援硬體加速的瀏覽器中開啟。\nThis game requires WebGL 2. Enable graphics acceleration in your browser.\n\n':''
+  const help=/WebGL|graphics context/i.test(msg)?'這個遊戲需要 WebGPU / WebGL 2。請在支援硬體加速的瀏覽器中開啟。\nThis game requires WebGPU / WebGL 2. Enable graphics acceleration in your browser.\n\n':''
   t.textContent='末班鐘聲   ·   THE LAST BELL\n\n'+help+msg
 }
 window.addEventListener('error', e=>fail(e.error||e.message))

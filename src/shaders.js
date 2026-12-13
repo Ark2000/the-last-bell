@@ -1,249 +1,432 @@
-export const surfaceVS=`
-attribute vec4 style;
-attribute vec3 shade;
-uniform float powers[128];
-varying vec3 vP,vN,vAlbedo;
-varying vec2 tex;
-varying vec3 prop;
-void main(){
-  vec4 p=modelMatrix*vec4(position,1.);
-  vP=p.xyz;
-  vN=normalize(mat3(modelMatrix)*normal);
-  vAlbedo=shade;
-  tex=uv;
-  prop=style.xyz;
-  if(style.w>=0.)prop.z*=powers[int(style.w+.5)];
-  gl_Position=projectionMatrix*viewMatrix*p;
-}
-`
-export const surfaceFS=`
-precision highp sampler2DArray;
-uniform sampler2DArray tiles;
-uniform sampler2D atlas,lightAtlas,beamDepth,reflections,floorAO;
-uniform mat4 beamMatrix,mirrorMatrix;
-uniform vec4 lampPos[10];
-uniform vec4 visitor;
-uniform vec3 lampCol[10];
-uniform vec3 ambient,beamPos,beamDir,fogColor;
-uniform float time,flashlight,thunder,blackout,shadowPx,mirrorOn,mirrorPass,mirrorY,sky,lightning;
-uniform int nLamps;
-varying vec3 vP,vN,vAlbedo;
-varying vec2 tex;
-varying vec3 prop;
-float hash(vec2 p){
-  vec3 p3=fract(vec3(p.xyx)*.1031);
-  p3+=dot(p3,p3.yzx+33.33);
-  return fract((p3.x+p3.y)*p3.z);
-}
-float sq(float a){return a*a;}
-// Concentric waves on the playing field catch the corridor lights.
-vec2 wave(vec2 st,float t){
-  vec2 p=floor(st);
-  float h=hash(p),age=fract(t+h*32.);
-  vec2 delta=fract(st)-.32-.36*vec2(hash(p+15.4),hash(p-92.1));
-  float r=length(delta);
-  float q=(r-age*.352)*63.;
-  float wavelet=sin(q)*(1.-smoothstep(.35,4.8,abs(q)))*sq(1.-age);
-  return wavelet*delta/(r+.013);
-}
-float atten(float d2){return sq(max(0.,1.-d2/101.))/(.84+d2);}
-float downShadow(vec3 l,float id,vec3 n){
-  if(l.y<=.04)return 1.;
-  vec3 l2=l-n*.018;
-  vec2 xy=vec2(-l2.x,l2.z)/l2.y*.15765;
-  float fade=smoothstep(.43,.495,max(abs(xy.x),abs(xy.y)));
-  if(fade>=1.)return 1.;
-  vec2 off=vec2(mod(id,6.),floor(id/6.));
-  vec2 t=(xy+.5+off)/6.;
-  float ref=1.0050251256*(1.-.08/(l2.y-.017));
-  float sum=0.;
-  vec2 v=vec2(1.0,.43)*shadowPx;
-  for(int i=0;i<4;i++){
-    float dep=textureLod(lightAtlas,t+v,0.).x;
-    sum+=smoothstep(-.00024,.00045,dep-ref);
-    v=mat2(-.737,.676,-.676,-.737)*v*1.22;
-  }
-  return mix(.088+.228*sum,1.,fade);
-}
-float beamShadow(vec3 p,vec3 n,float dist){
-  vec4 q=beamMatrix*vec4(p+n*.012,1.);
-  vec3 t=(q.xyz/q.w)*.5+.5;
-  if(q.w<=0.||any(greaterThan(abs(t.xy-.5),vec2(.495))))return 0.;
-  float sum=0.;
-  vec2 v=vec2(.00081,.00039);
-  for(int i=0;i<5;i++){
-    float dep=textureLod(beamDepth,t.xy+v,0.).r;
-    sum+=smoothstep(-.0001,.00012,dep-t.z+.00006+.00056/(1.+dist));
-    v=mat2(-.737,.676,-.676,-.737)*v*1.20;
-  }
-  return .045+.955*sum/5.;
-}
-vec3 illuminate(vec3 n, vec3 v,vec3 l,vec3 col,vec3 base,float r){
-  vec3 h=normalize(l+v);
-  float nl=max(.0,dot(n,l)),nv=clamp(dot(n,v),0.,1.);
-  float specPow=4.+120.*sq(1.-r);
-  float spec=pow(max(0.,dot(n,h)),specPow)*(.05+.70*pow(1.-max(0.,dot(h,v)),5.));
-  spec*=.25+specPow*.081;
-  return col*(base*(.075+nl*.925)+spec*(1.1-r)*smoothstep(-.12,.25,nl));
-}
-void main(){
-  #ifdef USE_DISCARD
-  if(mirrorPass>.5&&mirrorPass<1.5&&vP.y<mirrorY+.008)discard;
-  if(mirrorPass>1.5&&vP.z< -8.63)discard;
-  #endif
-  vec3 albedo=vAlbedo;
-  float k=floor(prop.x+.5);
-  float rough=prop.y;
-  float grain=.0;
-  vec2 st=tex;
-  vec2 dx=dFdx(st),dy=dFdy(st);
-  if(k>-.5){
-    vec3 tx=textureGrad(tiles,vec3(st,k),dx,dy).rgb;
-    grain=tx.g-.82;
-    albedo*=tx;
-  }else if(k< -1.5&&k> -3.5){
-    vec4 tx=texture2D(atlas,st);
-    #ifdef USE_DISCARD
-    if(k< -2.5&&tx.a<.35)discard;
-    #endif
-    albedo*=tx.rgb;
-  }
-  vec3 delta=cameraPosition-vP;
-  float dist=length(delta);
-  vec3 view=delta/dist;
-  vec3 n=normalize(vN);
-  float nh=max(0.,n.y);
-  bool floorMat=nh>.91&&(k==2.||k==6.||k==7.||k==5.);
-  float wet=0.;
-  if(floorMat){
-    wet=k==7.?.78:k==6.?.68:(k==5.?.42:.17);
-    if(vP.z>.3)wet+=.36;
-  }
-  vec2 grad=vec2(dFdx(grain),dFdy(grain));
-  vec2 ripple=vec2(0.);
-  if(floorMat&&vP.z>3.94&&vP.z<29.28&&vP.y<.121&&dist<19.&&mirrorPass<.5){
-    ripple=(wave(vP.xz*1.733,time*1.3)+wave(vP.zx*2.369+.33,time*1.573).yx)*(1.-smoothstep(5.,19.,dist));
-    n.xz+=ripple*.153;
-    wet*=.75+.25*smoothstep(-.23,.11,grain);
-  }
-  vec3 ldx=dFdx(vP),ldy=dFdy(vP);
-  vec3 bump=normalize(ldx+vec3(.00001))*grad.x+normalize(ldy+vec3(.00001))*grad.y;
-  n=normalize(n-bump*(floorMat?.62:.91));
-  rough=clamp(rough-grain*.24-wet*.26,.095,1.);
-  vec3 base=albedo*albedo;
-  float floorH=clamp(mod(vP.y+.06,4.)*.42,.0,1.);
-  float edge=1.;
-  if(vP.z<.03&&abs(vP.x)<30.){
-    float x=min(mod(vP.x+30.,12.),12.-mod(vP.x+30.,12.));
-    float z=min(abs(vP.z),abs(vP.z+9.));
-    if(abs(n.x)>.9)x=2.;
-    if(abs(n.z)>.9)z=2.;
-    edge*=.57+.43*smoothstep(0.,1.6,min(x,z));
-    if(abs(n.y)<.85)edge*=.65+.35*smoothstep(.02,.75,min(mod(vP.y,4.),4.-mod(vP.y,4.)));
-  }
-  float skySide=smoothstep(-4.,2.8,vP.z)*.62+(1.-smoothstep(-9.,-5.7,vP.z))*.64;
-  vec3 color=base*ambient*(.77+.28*n.y+.22*floorH)*edge*(.64+.75*skySide)*blackout;
-  color+=base*vec3(.34,.58,.76)*(skySide*.88+.12)*lightning;
-  // Keep a little reflected light on the inside of the window reveals.
-  for(int i=0;i<10;i++){
-    if(i>=nLamps)break;
-    vec3 lc=lampCol[i];
-    if(dot(lc,lc)<.00002)continue;
-    vec3 l=lampPos[i].xyz-vP;
-    float d2=dot(l,l);
-    if(d2>101.)continue;
-    float invD=inversesqrt(max(d2,1e-5));
-    vec3 lDir=l*invD;
-    float nl=dot(n,lDir);
-    float diff=atten(d2);
-    float bounce=max(0.,.00155-d2*.000025);
-    float id=lampPos[i].w;
-    float shade=1.;
-    if(id>=0.&&nl>-.15)shade=downShadow(l,id,n);
-    color+=illuminate(n,view,lDir,lc*(shade*diff),base,rough);
-    color+=base*lc*bounce*edge;
-  }
-  if(flashlight>.01&&dist<22.){
-    vec3 vec=vP-beamPos;
-    float d=length(vec);
-    float a=dot(normalize(vec),beamDir);
-    float hot=smoothstep(.91,.997,a);
-    float cone=.31*smoothstep(.79,.959,a)+hot*.69;
-    cone*=.97+.048*sin(a*257.);
-    if(cone>.004){
-      float sh=beamShadow(vP,n,d);
-      vec3 light=vec3(1.,.901,.693)*(.95+.05*hot)*cone*flashlight*(10./(2.95+d*d*.73))*sh;
-      color+=illuminate(n,view,-normalize(vec),light,base,rough);
-    }
-  }
-  float level=step(3.94,vP.y);
-  vec2 aoUv=vec2((vP.x+37.)/74.,(vP.z+10.)/46.*.5+.5*level);
-  float ao=texture2D(floorAO,aoUv).r;
-  if(abs(vP.x)<36.9&&vP.z> -10.&&vP.z<35.8){
-    color*=mix(ao,1.,smoothstep(.015,.69,abs(vP.y-level*4.)));
-  }
-  if(floorMat&&abs(vP.y-visitor.y)<.18&&(visitor.w>.5||(visitor.w<-.5&&mirrorPass>1.5))){
-    vec2 d=vP.xz-visitor.xz;
-    float r2=dot(d,d);
-    color*=1.-.45*exp(-r2*4.9)-.43*exp(-r2*42.);
-  }
-  color+=base*max(0.,prop.z);
-  // Soft shoulder. Reflection target stores the same display-referred values.
-  color=1.-exp(-color*1.1);
-  color=sqrt(max(color,0.));
-  // HDR target: strong emitters keep their overshoot past the shoulder so the bloom prefilter sees them.
-  if(mirrorPass<.5)color+=base*max(0.,prop.z-1.)*.3;
-  if(mirrorOn>.5&&mirrorPass<.5&&((mirrorOn<1.5&&wet>.1&&abs(vP.y-mirrorY)<.05)||(mirrorOn>1.5&&k< -3.5))){
-    vec4 q=mirrorMatrix*vec4(vP,1.);
-    vec2 t=q.xy/q.w*.5+.5;
-    float wall=step(1.5,mirrorOn);
-    t+=grad*mix(.079,.006,wall)+ripple*.045;
-    vec3 reflection=texture2D(reflections,t).rgb;
-    float f=mix((.155+.69*pow(1.-max(view.y,0.),2.4))*min(1.,wet),.84,wall);
-    color=mix(color,reflection*vec3(.88,.99,1.),f);
-  }
-  color+=length(ripple)*vec3(.058,.081,.094);
-  float haze=1.-exp(-dist*(.013+.009*smoothstep(-6.,11.,vP.z)));
-  vec3 mist=fogColor+vec3(.18,.26,.32)*lightning;
-  color=mix(color,mist,haze);
-  gl_FragColor=vec4(color,1.);
-}
-`
+import * as T from 'three/webgpu'
+import {
+  Fn,
+  Loop,
+  If,
+  Discard,
+  attribute,
+  texture,
+  uv,
+  positionLocal,
+  positionWorld,
+  positionView,
+  normalWorld,
+  cameraPosition,
+  screenCoordinate,
+  dFdx,
+  dFdy,
+  vec2,
+  vec3,
+  vec4,
+  float,
+  int,
+  abs,
+  max,
+  min,
+  mix,
+  clamp,
+  smoothstep,
+  step,
+  floor,
+  fract,
+  mod,
+  sin,
+  cos,
+  exp,
+  pow,
+  sqrt,
+  dot,
+  length,
+  normalize,
+} from 'three/tsl'
+import { triangularDither } from 'web-fps-engine'
 
-export const quadVS=`
-varying vec2 vUv;
-void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}
-`
-export const postFS=`
-varying vec2 vUv;
-uniform sampler2D src,glow,aoTex;
-uniform vec2 pixel;
-uniform float tick,brightness,fear,fade,grainAmount,aoAmount,glowGain;
-float hash(vec2 p){
-  return fract(52.982*fract(dot(p,vec2(.06711056,.00583715))));
+const hash2 = Fn(([p]) => {
+  const p3 = fract(vec3(p.x, p.y, p.x).mul(0.1031)).toVar()
+  p3.addAssign(dot(p3, vec3(p3.y, p3.z, p3.x).add(33.33)))
+  return fract(p3.x.add(p3.y).mul(p3.z))
+})
+
+const hashGrain = Fn(([p]) => fract(fract(dot(p, vec2(0.06711056, 0.00583715))).mul(52.982)))
+
+const sq = (x) => x.mul(x)
+
+const wave2 = Fn(([st, t]) => {
+  const p = floor(st)
+  const h = hash2(p)
+  const age = fract(t.add(h.mul(32.0)))
+  const jitter = vec2(hash2(p.add(15.4)), hash2(p.sub(92.1)))
+  const delta = fract(st).sub(0.32).sub(jitter.mul(0.36))
+  const r = length(delta)
+  const q = r.sub(age.mul(0.352)).mul(63.0)
+  const wavelet = sin(q).mul(float(1.0).sub(smoothstep(0.35, 4.8, abs(q)))).mul(sq(float(1.0).sub(age)))
+  return delta.mul(wavelet).div(r.add(0.013))
+})
+
+const atten = (d2) => sq(max(float(0.0), float(1.0).sub(d2.div(101.0)))).div(d2.add(0.84))
+
+const illuminate = Fn(([n, v, l, col, base, r]) => {
+  const h = normalize(l.add(v))
+  const nl = max(float(0.0), dot(n, l))
+  const specPow = sq(float(1.0).sub(r)).mul(120.0).add(4.0)
+  const fres = pow(float(1.0).sub(max(float(0.0), dot(h, v))), float(5.0)).mul(0.7).add(0.05)
+  const spec = pow(max(float(0.0), dot(n, h)), specPow).mul(fres).mul(specPow.mul(0.081).add(0.25))
+  const diff = base.mul(nl.mul(0.925).add(0.075))
+  const sp = vec3(spec.mul(float(1.1).sub(r)).mul(smoothstep(-0.12, 0.25, nl)))
+  return col.mul(diff.add(sp))
+})
+
+/** Linear view-distance depth writer (normalized by 25m) — identical on WebGPU & WebGL2. */
+export function createDepthWriteMaterial() {
+  const mat = new T.MeshBasicNodeMaterial({ side: T.FrontSide, fog: false })
+  mat.colorNode = Fn(() => {
+    const d = clamp(positionView.z.negate().div(25.0), 0.0, 1.0)
+    return vec4(d, d, d, float(1.0))
+  })()
+  return mat
 }
-void main(){
-  vec2 uv=vUv,center=uv-.5;
-  float grain=hash(gl_FragCoord.xy+vec2(tick*5.723,tick*.31));
-  float v=dot(center,center);
-  if(fear>.02)uv.x+=fear*(sin(uv.y*48.+tick*.22)*.0018+(grain-.5)*.0009);
-  vec3 c=texture2D(src,uv).rgb;
-  if(fear>.02){
-    c.r=texture2D(src,uv+center*vec2(.019,.004)*fear).r;
-    c.b=texture2D(src,uv-center*vec2(.021,.003)*fear).b;
-  }
-  // Half-resolution bilateral SSAO from the engine's AOPass.
-  if(aoAmount>.1)c*=mix(1.,texture2D(aoTex,vUv).r,aoAmount);
-  c+=texture2D(glow,uv).rgb*glowGain;
-  c=min(c,vec3(1.6));
-  c=(c-.125)*1.10+.118;
-  float l=dot(c,vec3(.3,.58,.12));
-  c=mix(vec3(l),c,.89);
-  c*=vec3(.961,1.01,1.015);
-  c*=brightness*(1.-smoothstep(.055,.54,v)*(.52+fear*.44));
-  c+=vec3(.005,.009,.012);
-  c=mix(c,c*vec3(1.18,.65,.53),fear*.68);
-  c+=(grain-.5)*grainAmount*(.44+min(.8,l*2.5)+fear);
-  gl_FragColor=vec4(max(c*fade,vec3(0.)),1.);
+
+/**
+ * Campus Uber-Shader rewritten in native WebGPU/TSL (`MeshBasicNodeMaterial`).
+ * `cut = false` omits Discard for full hardware Early-Z on opaque walls;
+ * `cut = true` enables alpha cutouts and mirror clip planes.
+ */
+export function createSurfaceMaterial(u, { cut = false } = {}) {
+  const mat = new T.MeshBasicNodeMaterial({ fog: false })
+  const aStyle = attribute('style', 'vec4')
+  const aShade = attribute('shade', 'vec3')
+
+  const downShadow = Fn(([l, id, n]) => {
+    const out = float(1.0).toVar()
+    If(l.y.greaterThan(0.04), () => {
+      const l2 = l.sub(n.mul(0.018))
+      const xy = vec2(l2.x.negate(), l2.z).div(l2.y).mul(0.15765)
+      const fade = smoothstep(0.43, 0.495, max(abs(xy.x), abs(xy.y)))
+      If(fade.lessThan(1.0), () => {
+        const off = vec2(mod(id, 6.0), floor(id.div(6.0)))
+        const t = xy.add(0.5).add(off).div(6.0)
+        const ref = l2.y.sub(0.055)
+        const sum = float(0.0).toVar()
+        const v = vec2(1.0, 0.43).mul(u.shadowPx).toVar()
+        Loop(4, () => {
+          const dep = texture(u.lightAtlas, clamp(t.add(v), 0.0, 1.0)).r.mul(25.0)
+          sum.addAssign(smoothstep(-0.08, 0.12, dep.sub(ref)))
+          const nx = v.x.mul(-0.737).sub(v.y.mul(0.676)).mul(1.22)
+          const ny = v.x.mul(0.676).sub(v.y.mul(0.737)).mul(1.22)
+          v.assign(vec2(nx, ny))
+        })
+        out.assign(mix(sum.mul(0.228).add(0.088), float(1.0), fade))
+      })
+    })
+    return out
+  })
+
+  const beamShadow = Fn(([p, n, dist]) => {
+    const out = float(0.0).toVar()
+    const q = u.beamMatrix.mul(vec4(p.add(n.mul(0.015)), 1.0))
+    const t = q.xy.div(max(q.w, float(0.0001))).mul(0.5).add(0.5)
+    const inBounds = q.w.greaterThan(0.0).and(abs(t.x.sub(0.5)).lessThan(0.495)).and(abs(t.y.sub(0.5)).lessThan(0.495))
+    If(inBounds, () => {
+      const viewDist = dot(p.sub(u.beamPos), u.beamDir)
+      const ref = viewDist.sub(float(0.07).add(dist.mul(0.012)))
+      const sum = float(0.0).toVar()
+      const v = vec2(0.00081, 0.00039).toVar()
+      Loop(5, () => {
+        const dep = texture(u.beamDepth, clamp(t.add(v), 0.0, 1.0)).r.mul(25.0)
+        sum.addAssign(smoothstep(-0.05, 0.09, dep.sub(ref)))
+        const nx = v.x.mul(-0.737).sub(v.y.mul(0.676)).mul(1.2)
+        const ny = v.x.mul(0.676).sub(v.y.mul(0.737)).mul(1.2)
+        v.assign(vec2(nx, ny))
+      })
+      out.assign(sum.div(5.0).mul(0.955).add(0.045))
+    })
+    return out
+  })
+
+  mat.colorNode = Fn(() => {
+    const vP = positionWorld
+    const vN = normalize(normalWorld)
+    const st = uv()
+
+    if (cut) {
+      If(u.mirrorPass.greaterThan(0.5).and(u.mirrorPass.lessThan(1.5)).and(vP.y.lessThan(u.mirrorY.add(0.008))), () => {
+        Discard()
+      })
+      If(u.mirrorPass.greaterThan(1.5).and(vP.z.lessThan(-8.63)), () => {
+        Discard()
+      })
+    }
+
+    const albedo = aShade.toVar()
+    const k = floor(aStyle.x.add(0.5))
+    const rough = aStyle.y.toVar()
+    const emit = aStyle.z.toVar()
+    If(aStyle.w.greaterThanEqual(0.0), () => {
+      const idx = clamp(int(aStyle.w.add(0.5)), 0, 127)
+      emit.mulAssign(u.powers.element(idx))
+    })
+
+    const grain = float(0.0).toVar()
+    const layer = clamp(k, 0.0, 15.0)
+    const tileSample = texture(u.tiles, st).depth(layer).rgb
+    const atlasSample = texture(u.atlas, st)
+    If(k.greaterThan(-0.5), () => {
+      grain.assign(tileSample.g.sub(0.82))
+      albedo.mulAssign(tileSample)
+    }).ElseIf(k.lessThan(-1.5).and(k.greaterThan(-3.5)), () => {
+      if (cut) {
+        If(k.lessThan(-2.5).and(atlasSample.a.lessThan(0.35)), () => {
+          Discard()
+        })
+      }
+      albedo.mulAssign(atlasSample.rgb)
+    })
+
+    const delta = cameraPosition.sub(vP)
+    const dist = max(length(delta), float(0.0001))
+    const view = delta.div(dist)
+    const n = vN.toVar()
+    const nh = max(float(0.0), n.y)
+    const isFloorK = abs(k.sub(2.0)).lessThan(0.5)
+      .or(abs(k.sub(6.0)).lessThan(0.5))
+      .or(abs(k.sub(7.0)).lessThan(0.5))
+      .or(abs(k.sub(5.0)).lessThan(0.5))
+    const floorMat = nh.greaterThan(0.91).and(isFloorK)
+
+    const wet = float(0.0).toVar()
+    If(floorMat, () => {
+      const w0 = mix(
+        mix(mix(float(0.17), float(0.42), step(4.5, k)), float(0.68), step(5.5, k)),
+        float(0.78),
+        step(6.5, k),
+      )
+      wet.assign(w0.add(step(0.3, vP.z).mul(0.36)))
+    })
+
+    const grad = vec2(dFdx(grain), dFdy(grain))
+    const ripple = vec2(0.0, 0.0).toVar()
+    const rainZone = floorMat
+      .and(vP.z.greaterThan(3.94))
+      .and(vP.z.lessThan(29.28))
+      .and(vP.y.lessThan(0.121))
+      .and(dist.lessThan(19.0))
+      .and(u.mirrorPass.lessThan(0.5))
+    If(rainZone, () => {
+      const wA = wave2(vP.xz.mul(1.733), u.time.mul(1.3))
+      const wB = wave2(vec2(vP.z, vP.x).mul(2.369).add(0.33), u.time.mul(1.573))
+      const fadeR = float(1.0).sub(smoothstep(5.0, 19.0, dist))
+      ripple.assign(wA.add(vec2(wB.y, wB.x)).mul(fadeR))
+      n.assign(vec3(n.x.add(ripple.x.mul(0.153)), n.y, n.z.add(ripple.y.mul(0.153))))
+      wet.mulAssign(smoothstep(-0.23, 0.11, grain).mul(0.25).add(0.75))
+    })
+
+    const ldx = dFdx(vP)
+    const ldy = dFdy(vP)
+    const bump = normalize(ldx.add(vec3(0.00001))).mul(grad.x).add(normalize(ldy.add(vec3(0.00001))).mul(grad.y))
+    n.assign(normalize(n.sub(bump.mul(mix(float(0.91), float(0.62), floorMat.toFloat())))))
+    rough.assign(clamp(rough.sub(grain.mul(0.24)).sub(wet.mul(0.26)), 0.095, 1.0))
+
+    const base = albedo.mul(albedo)
+    const floorH = clamp(mod(vP.y.add(0.06), 4.0).mul(0.42), 0.0, 1.0)
+    const edge = float(1.0).toVar()
+    If(vP.z.lessThan(0.03).and(abs(vP.x).lessThan(30.0)), () => {
+      const mx = mod(vP.x.add(30.0), 12.0)
+      const x0 = min(mx, float(12.0).sub(mx))
+      const z0 = min(abs(vP.z), abs(vP.z.add(9.0)))
+      const x1 = mix(x0, float(2.0), step(0.9, abs(n.x)))
+      const z1 = mix(z0, float(2.0), step(0.9, abs(n.z)))
+      edge.mulAssign(smoothstep(0.0, 1.6, min(x1, z1)).mul(0.43).add(0.57))
+      If(abs(n.y).lessThan(0.85), () => {
+        const my = mod(vP.y, 4.0)
+        edge.mulAssign(smoothstep(0.02, 0.75, min(my, float(4.0).sub(my))).mul(0.35).add(0.65))
+      })
+    })
+
+    const skySide = smoothstep(-4.0, 2.8, vP.z).mul(0.62).add(float(1.0).sub(smoothstep(-9.0, -5.7, vP.z)).mul(0.64))
+    const color = base
+      .mul(u.ambient)
+      .mul(n.y.mul(0.28).add(0.77).add(floorH.mul(0.22)))
+      .mul(edge)
+      .mul(skySide.mul(0.75).add(0.64))
+      .mul(u.blackout)
+      .toVar()
+    color.addAssign(base.mul(vec3(0.34, 0.58, 0.76)).mul(skySide.mul(0.88).add(0.12)).mul(u.lightning))
+
+    // Up to 10 active zone lamps
+    Loop(10, ({ i }) => {
+      If(float(i).lessThan(u.nLamps), () => {
+        const lc = u.lampCol.element(i)
+        If(dot(lc, lc).greaterThan(0.00002), () => {
+          const lp = u.lampPos.element(i)
+          const l = lp.xyz.sub(vP)
+          const d2 = dot(l, l)
+          If(d2.lessThan(101.0), () => {
+            const lDir = l.div(sqrt(max(d2, float(0.00001))))
+            const nl = dot(n, lDir)
+            const diff = atten(d2)
+            const bounce = max(float(0.0), float(0.00155).sub(d2.mul(0.000025)))
+            const shade = float(1.0).toVar()
+            If(lp.w.greaterThanEqual(0.0).and(nl.greaterThan(-0.15)), () => {
+              shade.assign(downShadow(l, lp.w, n))
+            })
+            color.addAssign(illuminate(n, view, lDir, lc.mul(shade.mul(diff)), base, rough))
+            color.addAssign(base.mul(lc).mul(bounce).mul(edge))
+          })
+        })
+      })
+    })
+
+    // Flashlight cone + shadow
+    If(u.flashlight.greaterThan(0.01).and(dist.lessThan(22.0)), () => {
+      const vec = vP.sub(u.beamPos)
+      const d = max(length(vec), float(0.0001))
+      const dir = vec.div(d)
+      const a = dot(dir, u.beamDir)
+      const hot = smoothstep(0.91, 0.997, a)
+      const cone = smoothstep(0.79, 0.959, a).mul(0.31).add(hot.mul(0.69)).mul(sin(a.mul(257.0)).mul(0.048).add(0.97))
+      If(cone.greaterThan(0.004), () => {
+        const sh = beamShadow(vP, n, d)
+        const light = vec3(1.0, 0.901, 0.693)
+          .mul(hot.mul(0.05).add(0.95))
+          .mul(cone)
+          .mul(u.flashlight)
+          .mul(float(10.0).div(d.mul(d).mul(0.73).add(2.95)))
+          .mul(sh)
+        color.addAssign(illuminate(n, view, dir.negate(), light, base, rough))
+      })
+    })
+
+    // Floor contact AO
+    const level = step(3.94, vP.y)
+    const aoUv = vec2(vP.x.add(37.0).div(74.0), vP.z.add(10.0).div(46.0).mul(0.5).add(level.mul(0.5)))
+    const floorAo = texture(u.floorAO, clamp(aoUv, 0.0, 1.0)).r
+    If(abs(vP.x).lessThan(36.9).and(vP.z.greaterThan(-10.0)).and(vP.z.lessThan(35.8)), () => {
+      color.mulAssign(mix(floorAo, float(1.0), smoothstep(0.015, 0.69, abs(vP.y.sub(level.mul(4.0))))))
+    })
+
+    // Visitor contact shadow
+    const visActive = u.visitor.w.greaterThan(0.5).or(u.visitor.w.lessThan(-0.5).and(u.mirrorPass.greaterThan(1.5)))
+    If(floorMat.and(abs(vP.y.sub(u.visitor.y)).lessThan(0.18)).and(visActive), () => {
+      const vd = vP.xz.sub(u.visitor.xz)
+      const r2 = dot(vd, vd)
+      color.mulAssign(float(1.0).sub(exp(r2.mul(-4.9)).mul(0.45)).sub(exp(r2.mul(-42.0)).mul(0.43)))
+    })
+
+    color.addAssign(base.mul(max(float(0.0), emit)))
+    // Soft shoulder + HDR emitter overshoot for bloom
+    color.assign(vec3(1.0).sub(exp(color.mul(-1.1))))
+    color.assign(sqrt(max(color, vec3(0.0))))
+    If(u.mirrorPass.lessThan(0.5), () => {
+      color.addAssign(base.mul(max(float(0.0), emit.sub(1.0))).mul(0.3))
+    })
+
+    // Planar wet-floor / bathroom mirror reflection (only in main opaque pass — never binds reflect RT while rendering into it!)
+    if (!cut) {
+      const reflMask = u.mirrorOn
+        .greaterThan(0.5)
+        .and(u.mirrorPass.lessThan(0.5))
+        .and(
+          u.mirrorOn.lessThan(1.5).and(wet.greaterThan(0.1)).and(abs(vP.y.sub(u.mirrorY)).lessThan(0.05)).or(
+            u.mirrorOn.greaterThan(1.5).and(k.lessThan(-3.5)),
+          ),
+        )
+      If(reflMask, () => {
+        const q = u.mirrorMatrix.mul(vec4(vP, 1.0))
+        const wall = step(1.5, u.mirrorOn)
+        const rt = q.xy
+          .div(max(q.w, float(0.0001)))
+          .mul(0.5)
+          .add(0.5)
+          .add(grad.mul(mix(float(0.079), float(0.006), wall)))
+          .add(ripple.mul(0.045))
+        const refl = texture(u.reflections, clamp(rt, 0.0, 1.0)).rgb
+        const f = mix(
+          pow(float(1.0).sub(max(view.y, float(0.0))), float(2.4)).mul(0.69).add(0.155).mul(min(float(1.0), wet)),
+          float(0.84),
+          wall,
+        )
+        color.assign(mix(color, refl.mul(vec3(0.88, 0.99, 1.0)), f))
+      })
+    }
+
+    color.addAssign(vec3(0.058, 0.081, 0.094).mul(length(ripple)))
+    const haze = float(1.0).sub(exp(dist.mul(smoothstep(-6.0, 11.0, vP.z).mul(0.009).add(0.013)).negate()))
+    const mist = u.fogColor.add(vec3(0.18, 0.26, 0.32).mul(u.lightning))
+    color.assign(mix(color, mist, haze))
+
+    return vec4(color, float(1.0))
+  })()
+
+  return mat
 }
-`
+
+/** Rain-streaked campus glass material (native TSL). */
+export function createGlassMaterial(u) {
+  const mat = new T.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, fog: false })
+  mat.colorNode = Fn(() => {
+    const d = normalize(cameraPosition.sub(positionWorld))
+    const fres = pow(float(1.0).sub(abs(dot(d, normalize(normalWorld)))), float(3.0))
+    const q = texture(u.tiles, uv().mul(vec2(1.0, 0.66))).depth(12.0).r
+    const streak = smoothstep(0.877, 0.998, q)
+    const c = vec3(0.105, 0.212, 0.226).add(vec3(0.23, 0.3, 0.35).mul(u.lightning)).add(streak.mul(0.38))
+    return vec4(c, fres.mul(0.47).add(0.13).add(streak.mul(0.3)))
+  })()
+  return mat
+}
+
+/** Mountain night sky with dual drifting cloud decks and lightning (native TSL). */
+export function createSkyMaterial(u) {
+  const mat = new T.MeshBasicNodeMaterial({ side: T.BackSide, depthWrite: false, fog: false })
+  mat.colorNode = Fn(() => {
+    const d = normalize(positionLocal)
+    const h = clamp(d.y.mul(1.65).add(0.015), 0.0, 1.0)
+    const fog = vec3(0.127, 0.207, 0.235)
+    let c = mix(fog, vec3(0.026, 0.052, 0.095), pow(h, float(0.65)))
+    const moonDir = normalize(vec3(0.46, 0.66, 1.0))
+    const moon = pow(max(float(0.0), dot(d, moonDir)), float(14.0))
+    const st = d.xz.div(max(d.y, float(0.0)).add(0.155))
+    const wind = vec2(-0.0011, 0.00037).mul(u.time)
+    const a = texture(u.tiles, st.mul(0.224).add(wind)).depth(10.0).g
+    const b = texture(u.tiles, st.mul(0.63).add(wind.mul(3.8))).depth(10.0).g
+    const clouds = smoothstep(0.56, 0.958, a.mul(0.69).add(b.mul(0.31)))
+    const contrast = smoothstep(0.02, 0.38, d.y).mul(clouds.sub(0.52))
+    c = c.mul(contrast.mul(0.48).add(1.0))
+    c = c.add(vec3(0.096, 0.123, 0.145).mul(moon).mul(contrast.mul(0.68).add(1.0)))
+    c = c.add(vec3(0.38, 0.52, 0.59).mul(u.lightning).mul(contrast.mul(0.64).add(1.0)))
+    return vec4(c, float(1.0))
+  })()
+  return mat
+}
+
+/** Bell's post-processing grade node for `web-fps-engine` RenderPipeline (native TSL). */
+export function createPostGrade(p) {
+  return (ctx) =>
+    Fn(() => {
+      const uv0 = ctx.uv
+      const center = uv0.sub(0.5)
+      const grain = hashGrain(screenCoordinate.xy.add(vec2(p.tick.mul(5.723), p.tick.mul(0.31))))
+      const v = dot(center, center)
+      const fearOn = step(0.02, p.fear)
+      const shiftX = p.fear.mul(sin(uv0.y.mul(48.0).add(p.tick.mul(0.22))).mul(0.0018).add(grain.sub(0.5).mul(0.0009))).mul(fearOn)
+      const uvT = vec2(clamp(uv0.x.add(shiftX), 0.0, 1.0), uv0.y)
+
+      let c = ctx.color.sample(uvT).rgb
+      const cr = ctx.color.sample(clamp(uvT.add(center.mul(vec2(0.019, 0.004)).mul(p.fear)), 0.0, 1.0)).r
+      const cb = ctx.color.sample(clamp(uvT.sub(center.mul(vec2(0.021, 0.003)).mul(p.fear)), 0.0, 1.0)).b
+      c = mix(c, vec3(cr, c.g, cb), fearOn)
+
+      c = c.mul(mix(float(1.0), ctx.ao, ctx.aoStrength.mul(p.aoAmount)))
+      c = c.add(ctx.bloom.rgb.mul(p.glowGain))
+      c = min(c, vec3(1.6))
+      c = c.sub(0.125).mul(1.1).add(0.118)
+      const l = dot(c, vec3(0.3, 0.58, 0.12))
+      c = mix(vec3(l), c, 0.89)
+      c = c.mul(vec3(0.961, 1.01, 1.015))
+      c = c.mul(p.brightness).mul(float(1.0).sub(smoothstep(0.055, 0.54, v).mul(p.fear.mul(0.44).add(0.52))))
+      c = c.add(vec3(0.005, 0.009, 0.012))
+      c = mix(c, c.mul(vec3(1.18, 0.65, 0.53)), p.fear.mul(0.68))
+      c = c.add(grain.sub(0.5).mul(p.grainAmount).mul(min(float(0.8), l.mul(2.5)).add(0.44).add(p.fear)))
+      c = clamp(max(c.mul(p.fade), vec3(0.0)).add(triangularDither(uv0, ctx.time)), 0.0, 1.0)
+      return vec4(c, float(1.0))
+    })()
+}

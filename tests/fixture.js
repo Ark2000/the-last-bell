@@ -1,4 +1,5 @@
-import * as T from 'three'
+import * as T from 'three/webgpu'
+import {uniform} from 'three/tsl'
 import {School} from '../src/world.js'
 import {View} from '../src/renderer.js'
 import {paint} from '../src/art.js'
@@ -15,9 +16,18 @@ export function schoolFixture(){
   paintContext.canvas=sheet
   globalThis.document={createElement:()=>sheet}
   const art={label:()=>paint(0xffffff),sign:()=>paint(0xffffff),vertical:()=>paint(0xffffff)}
+  const dummyTex=new T.DataTexture(new Uint8Array([255,255,255,255]),1,1)
+  const dummyArr=new T.DataArrayTexture(new Uint8Array([255,255,255,255]),1,1,1)
   const renderer=Object.assign(Object.create(View.prototype),{
-    scene:new T.Scene(),zones:new Map(),lamps:[],shadowCount:0,sprites:[],visibleGroups:[],
-    common:{time:{value:0},lightning:{value:0},flashlight:{value:0},visitor:{value:new T.Vector4()}},
+    scene:new T.Scene(),zones:new Map(),zoneList:[],lamps:[],shadowCount:0,sprites:[],visibleGroups:[],
+    common:{
+      tiles:dummyArr,atlas:dummyTex,floorAO:dummyTex,lightAtlas:dummyTex,beamDepth:dummyTex,reflections:dummyTex,
+      powers:uniform(0),beamMatrix:uniform(new T.Matrix4()),mirrorMatrix:uniform(new T.Matrix4()),
+      beamPos:uniform(new T.Vector3()),beamDir:uniform(new T.Vector3(0,0,-1)),fogColor:uniform(new T.Vector3()),
+      time:uniform(0),lightning:uniform(0),flashlight:uniform(0),blackout:uniform(1),
+      shadowPx:uniform(0),mirrorPass:uniform(0),mirrorOn:uniform(0),mirrorY:uniform(0),
+      visitor:uniform(new T.Vector4()),
+    },
     contact(){},bake(){},halo(){return new T.Object3D()}
   })
   try{

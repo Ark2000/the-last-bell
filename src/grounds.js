@@ -1,4 +1,25 @@
-import * as T from 'three'
+import * as T from 'three/webgpu'
+import {
+  Fn,
+  attribute,
+  instancedBufferAttribute,
+  uv,
+  positionLocal,
+  cameraPosition,
+  cameraViewMatrix,
+  vec3,
+  vec4,
+  float,
+  abs,
+  max,
+  mod,
+  sin,
+  cos,
+  length,
+  smoothstep,
+  mix,
+  step,
+} from 'three/tsl'
 import {busStop} from './farewell.js'
 import {paint,type,line,canvas} from './art.js'
 import {random,clamp} from './space.js'
@@ -306,47 +327,85 @@ function weather(w){
     tails[i*2+1]=r.range(.077,.21)
     speeds[i*2]=speeds[i*2+1]=-r.range(1.276,5.88)
   }
-  const g=new T.BufferGeometry()
-  g.setAttribute('position',new T.BufferAttribute(drops,3));g.setAttribute('speed',new T.BufferAttribute(speeds,1))
-  g.setAttribute('tail',new T.BufferAttribute(tails,1))
-  const m=new T.ShaderMaterial({uniforms:{t:w.renderer.common.time,storm:w.renderer.common.lightning},
-    vertexShader:`attribute float speed,tail; uniform float t; varying float f;
-    void main(){vec3 p=position;
-      float alpha;
-      if(speed>0.){
-        // Wrap both ends together to avoid a full-height streak every cycle.
-        float y=mod(p.y-speed*t,22.)+tail;
-        p.x-=y*.079;p.y=y;
-        alpha=.25+.75*smoothstep(8.,14.,speed);
-      }else{
-        float a=mod(t+abs(p.x)*7.3,-speed);
-        p.y+=3.535*max(0.,1.-a*a*1.424)+tail*min(1.,a*1.2);
-        alpha=(1.-smoothstep(.804,.844,a))*1.37;
-      }
-      vec4 v=modelViewMatrix*vec4(p,1.);
-      f=alpha*(1.-smoothstep(1.,28.,-v.z))*smoothstep(.13,.56,-v.z);
-      if(abs(p.x)<8.5&&p.z>29.3&&p.y<4.51)f=0.;
-      if(abs(p.x-.17)<1.57&&abs(p.z+17.35)<.84&&p.y<2.454)f=0.;
-      gl_Position=projectionMatrix*v;}`,
-    fragmentShader:`uniform float storm;varying float f;void main(){gl_FragColor=vec4(.53,.77,.85,f*(.219+storm*.31));}`,
-    depthWrite:false,transparent:true,blending:T.AdditiveBlending
+  const g = new T.BufferGeometry()
+  g.setAttribute('position', new T.BufferAttribute(drops, 3))
+  g.setAttribute('speed', new T.BufferAttribute(speeds, 1))
+  g.setAttribute('tail', new T.BufferAttribute(tails, 1))
+
+  const aSpeed = attribute('speed', 'float')
+  const aTail = attribute('tail', 'float')
+  const uTime = w.renderer.common.time
+  const uStorm = w.renderer.common.lightning
+
+  const rainPos = Fn(() => {
+    const p0 = positionLocal
+    const fallY = mod(p0.y.sub(aSpeed.mul(uTime)), 22.0).add(aTail)
+    const fallPos = vec3(p0.x.sub(fallY.mul(0.079)), fallY, p0.z)
+    const dripA = mod(uTime.add(abs(p0.x).mul(7.3)), max(float(0.001), aSpeed.negate()))
+    const dripY = p0.y.add(max(float(0.0), float(1.0).sub(dripA.mul(dripA).mul(1.424))).mul(3.535)).add(aTail.mul(dripA.mul(1.2).min(1.0)))
+    const dripPos = vec3(p0.x, dripY, p0.z)
+    return mix(dripPos, fallPos, step(0.0, aSpeed))
   })
-  const lines=new T.LineSegments(g,m);lines.frustumCulled=false;w.scene.add(lines)
-  const particles=new Float32Array(510*3)
-  for(let i=0;i<particles.length;i++)particles[i]=r.range(-4,4)
-  const dustG=new T.BufferGeometry();dustG.setAttribute('position',new T.BufferAttribute(particles,3))
-  const dustM=new T.ShaderMaterial({
-    uniforms:{t:w.renderer.common.time,flash:w.renderer.common.flashlight},
-    vertexShader:`uniform float t; varying float a;void main(){
-      vec3 p=position+vec3(.15*sin(t*.23+position.y),-.055*t,.11*cos(t*.38+position.z));
-      p=mod(p-cameraPosition+4.,8.)-4.;
-      vec4 v=viewMatrix*vec4(p+cameraPosition,1.);
-      a=(1.-smoothstep(.87,3.8,-v.z))*smoothstep(.1,.78,-v.z);
-      gl_PointSize=clamp(2.8/(-v.z),.67,2.65);
-      gl_Position=projectionMatrix*v;}`,
-    fragmentShader:`uniform float flash;varying float a;void main(){gl_FragColor=vec4(.84,.86,.73,a*(.11+.29*flash)*(1.-smoothstep(.05,.5,length(gl_PointCoord-.5))));}`,
-    depthWrite:false,transparent:true,blending:T.AdditiveBlending
+
+  const rainMat = new T.LineBasicNodeMaterial({
+    depthWrite: false,
+    transparent: true,
+    blending: T.AdditiveBlending,
+    fog: false,
   })
-  const dust=new T.Points(dustG,dustM);dust.frustumCulled=false;w.scene.add(dust)
+  rainMat.positionNode = rainPos()
+  rainMat.colorNode = Fn(() => {
+    const p = rainPos()
+    const isFall = step(0.0, aSpeed)
+    const fallAlpha = smoothstep(8.0, 14.0, aSpeed).mul(0.75).add(0.25)
+    const dripA = mod(uTime.add(abs(positionLocal.x).mul(7.3)), max(float(0.001), aSpeed.negate()))
+    const dripAlpha = float(1.0).sub(smoothstep(0.804, 0.844, dripA)).mul(1.37)
+    const baseA = mix(dripAlpha, fallAlpha, isFall)
+    const vz = cameraViewMatrix.mul(vec4(p, 1.0)).z.negate()
+    const f = baseA.mul(float(1.0).sub(smoothstep(1.0, 28.0, vz))).mul(smoothstep(0.13, 0.56, vz)).toVar()
+    const shelter1 = abs(p.x).lessThan(8.5).and(p.z.greaterThan(29.3)).and(p.y.lessThan(4.51))
+    const shelter2 = abs(p.x.sub(0.17)).lessThan(1.57).and(abs(p.z.add(17.35)).lessThan(0.84)).and(p.y.lessThan(2.454))
+    const mask = mix(float(1.0), float(0.0), shelter1.or(shelter2).toFloat())
+    return vec4(0.53, 0.77, 0.85, f.mul(mask).mul(uStorm.mul(0.31).add(0.219)))
+  })()
+  const lines = new T.LineSegments(g, rainMat)
+  lines.frustumCulled = false
+  w.scene.add(lines)
+
+  // Floating school dust motes (WebGPU-native billboarded InstancedMesh, zero 1px point bug!)
+  const dustCount = 510
+  const particles = new Float32Array(dustCount * 3)
+  for (let i = 0; i < particles.length; i++) particles[i] = r.range(-4, 4)
+  const dustBaseAttr = new T.InstancedBufferAttribute(particles, 3)
+  const dustBase = instancedBufferAttribute(dustBaseAttr)
+  const uFlash = w.renderer.common.flashlight
+
+  const dustPos = Fn(() => {
+    const p0 = dustBase.add(vec3(sin(uTime.mul(0.23).add(dustBase.y)).mul(0.15), uTime.mul(-0.055), cos(uTime.mul(0.38).add(dustBase.z)).mul(0.11)))
+    const rel = mod(p0.sub(cameraPosition).add(4.0), 8.0).sub(4.0)
+    return rel.add(cameraPosition)
+  })
+  const dustM = new T.SpriteNodeMaterial({
+    depthWrite: false,
+    transparent: true,
+    blending: T.AdditiveBlending,
+    fog: false,
+  })
+  dustM.positionNode = dustPos()
+  dustM.scaleNode = float(0.012)
+  dustM.colorNode = Fn(() => {
+    const p = dustPos()
+    const vz = cameraViewMatrix.mul(vec4(p, 1.0)).z.negate()
+    const a = float(1.0).sub(smoothstep(0.87, 3.8, vz)).mul(smoothstep(0.1, 0.78, vz))
+    const disc = float(1.0).sub(smoothstep(0.05, 0.5, length(uv().sub(0.5))))
+    return vec4(0.84, 0.86, 0.73, a.mul(uFlash.mul(0.29).add(0.11)).mul(disc))
+  })()
+  const dust = new T.InstancedMesh(new T.PlaneGeometry(1, 1), dustM, dustCount)
+  dust.count = dustCount
+  dust.frustumCulled = false
+  const idM = new T.Matrix4()
+  for (let i = 0; i < dustCount; i++) dust.setMatrixAt(i, idM)
+  dust.instanceMatrix.needsUpdate = true
+  w.scene.add(dust)
 }
 
