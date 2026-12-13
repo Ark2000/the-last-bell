@@ -58,12 +58,12 @@ float downShadow(vec3 l,float id,vec3 n){
   float ref=1.0050251256*(1.-.08/(l2.y-.017));
   float sum=0.;
   vec2 v=vec2(1.0,.43)*shadowPx;
-  for(int i=0;i<5;i++){
+  for(int i=0;i<4;i++){
     float dep=textureLod(lightAtlas,t+v,0.).x;
     sum+=smoothstep(-.00024,.00045,dep-ref);
-    v=mat2(-.737,.676,-.676,-.737)*v*1.18;
+    v=mat2(-.737,.676,-.676,-.737)*v*1.22;
   }
-  return mix(.088+.1824*sum,1.,fade);
+  return mix(.088+.228*sum,1.,fade);
 }
 float beamShadow(vec3 p,vec3 n,float dist){
   vec4 q=beamMatrix*vec4(p+n*.012,1.);
@@ -71,12 +71,12 @@ float beamShadow(vec3 p,vec3 n,float dist){
   if(q.w<=0.||any(greaterThan(abs(t.xy-.5),vec2(.495))))return 0.;
   float sum=0.;
   vec2 v=vec2(.00081,.00039);
-  for(int i=0;i<7;i++){
+  for(int i=0;i<5;i++){
     float dep=textureLod(beamDepth,t.xy+v,0.).r;
     sum+=smoothstep(-.0001,.00012,dep-t.z+.00006+.00056/(1.+dist));
-    v=mat2(-.737,.676,-.676,-.737)*v*1.16;
+    v=mat2(-.737,.676,-.676,-.737)*v*1.20;
   }
-  return .045+.955*sum/7.;
+  return .045+.955*sum/5.;
 }
 vec3 illuminate(vec3 n, vec3 v,vec3 l,vec3 col,vec3 base,float r){
   vec3 h=normalize(l+v);
@@ -87,8 +87,10 @@ vec3 illuminate(vec3 n, vec3 v,vec3 l,vec3 col,vec3 base,float r){
   return col*(base*(.075+nl*.925)+spec*(1.1-r)*smoothstep(-.12,.25,nl));
 }
 void main(){
+  #ifdef USE_DISCARD
   if(mirrorPass>.5&&mirrorPass<1.5&&vP.y<mirrorY+.008)discard;
   if(mirrorPass>1.5&&vP.z< -8.63)discard;
+  #endif
   vec3 albedo=vAlbedo;
   float k=floor(prop.x+.5);
   float rough=prop.y;
@@ -101,7 +103,9 @@ void main(){
     albedo*=tx;
   }else if(k< -1.5&&k> -3.5){
     vec4 tx=texture2D(atlas,st);
+    #ifdef USE_DISCARD
     if(k< -2.5&&tx.a<.35)discard;
+    #endif
     albedo*=tx.rgb;
   }
   vec3 delta=cameraPosition-vP;
@@ -148,12 +152,15 @@ void main(){
     vec3 l=lampPos[i].xyz-vP;
     float d2=dot(l,l);
     if(d2>101.)continue;
-    float id=lampPos[i].w;
-    float shade=1.;
-    if(id>=0.)shade=downShadow(l,id,n);
+    float invD=inversesqrt(max(d2,1e-5));
+    vec3 lDir=l*invD;
+    float nl=dot(n,lDir);
     float diff=atten(d2);
     float bounce=max(0.,.00155-d2*.000025);
-    color+=illuminate(n,view,normalize(l),lc*(shade*diff),base,rough);
+    float id=lampPos[i].w;
+    float shade=1.;
+    if(id>=0.&&nl>-.15)shade=downShadow(l,id,n);
+    color+=illuminate(n,view,lDir,lc*(shade*diff),base,rough);
     color+=base*lc*bounce*edge;
   }
   if(flashlight>.01&&dist<22.){
@@ -184,6 +191,8 @@ void main(){
   // Soft shoulder. Reflection target stores the same display-referred values.
   color=1.-exp(-color*1.1);
   color=sqrt(max(color,0.));
+  // HDR target: strong emitters keep their overshoot past the shoulder so the bloom prefilter sees them.
+  if(mirrorPass<.5)color+=base*max(0.,prop.z-1.)*.3;
   if(mirrorOn>.5&&mirrorPass<.5&&((mirrorOn<1.5&&wet>.1&&abs(vP.y-mirrorY)<.05)||(mirrorOn>1.5&&k< -3.5))){
     vec4 q=mirrorMatrix*vec4(vP,1.);
     vec2 t=q.xy/q.w*.5+.5;
@@ -205,58 +214,17 @@ export const quadVS=`
 varying vec2 vUv;
 void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}
 `
-export const bloomFS=`
-uniform sampler2D src;
-uniform vec2 pixel;
-uniform float first;
-varying vec2 vUv;
-void main(){
-  vec3 sum=vec3(0.);
-  for(int i=-5;i<=5;i++){
-    vec3 c=texture2D(src,vUv+pixel*float(i)).rgb;
-    if(first>.5)c*=smoothstep(.60,1.,max(c.r,max(c.g,c.b)));
-    sum+=c*exp(-.080*float(i*i));
-  }
-  gl_FragColor=vec4(sum*.166,1.);
-}
-`
 export const postFS=`
 varying vec2 vUv;
-uniform sampler2D src,depthTex,glow;
-uniform vec2 pixel,frustum;
-uniform float tick,brightness,fear,fade,grainAmount,aoAmount;
+uniform sampler2D src,glow,aoTex;
+uniform vec2 pixel;
+uniform float tick,brightness,fear,fade,grainAmount,aoAmount,glowGain;
 float hash(vec2 p){
   return fract(52.982*fract(dot(p,vec2(.06711056,.00583715))));
-}
-vec3 viewPos(vec2 st){
-  float d=texture2D(depthTex,st).r;
-  float z=.046/(1.-d*(1.-.046/130.));
-  return vec3((st*2.-1.)*frustum,-1.)*z;
-}
-float occlusion(vec2 st,float noise){
-  vec3 v=viewPos(st);
-  if(v.z< -36.)return 1.;
-  vec3 a=viewPos(st+vec2(pixel.x,0.))-v,b=v-viewPos(st-vec2(pixel.x,0.)),
-       c=viewPos(st+vec2(0.,pixel.y))-v,d=v-viewPos(st-vec2(0.,pixel.y));
-  vec3 n=normalize(cross(abs(a.z)<abs(b.z)?a:b,abs(c.z)<abs(d.z)?c:d));
-  float a0=noise*6.283;
-  vec2 dir=vec2(cos(a0),sin(a0));
-  float radius=clamp(.24/(-v.z),pixel.y*3.,.13);
-  float sum=0.;
-  for(int i=0;i<11;i++){
-    float t=(float(i)+.6)/11.;
-    vec2 o=st+dir*radius*(.042+t*t*.96)/frustum;
-    vec3 delta=viewPos(o)-v;
-    float len=length(delta);
-    sum+=max(0.,dot(delta,n)/(len+.001)-.065)*max(0.,1.-len*1.7)*smoothstep(.0006,.007,len);
-    dir=mat2(-.7374,.6755,-.6755,-.7374)*dir;
-  }
-  return clamp(1.-sum*.195,.40,1.);
 }
 void main(){
   vec2 uv=vUv,center=uv-.5;
   float grain=hash(gl_FragCoord.xy+vec2(tick*5.723,tick*.31));
-  float noise=hash(gl_FragCoord.xy);
   float v=dot(center,center);
   if(fear>.02)uv.x+=fear*(sin(uv.y*48.+tick*.22)*.0018+(grain-.5)*.0009);
   vec3 c=texture2D(src,uv).rgb;
@@ -264,8 +232,10 @@ void main(){
     c.r=texture2D(src,uv+center*vec2(.019,.004)*fear).r;
     c.b=texture2D(src,uv-center*vec2(.021,.003)*fear).b;
   }
-  if(aoAmount>.1)c*=mix(1.,occlusion(uv,noise),aoAmount);
-  c+=texture2D(glow,uv).rgb*.27;
+  // Half-resolution bilateral SSAO from the engine's AOPass.
+  if(aoAmount>.1)c*=mix(1.,texture2D(aoTex,vUv).r,aoAmount);
+  c+=texture2D(glow,uv).rgb*glowGain;
+  c=min(c,vec3(1.6));
   c=(c-.125)*1.10+.118;
   float l=dot(c,vec3(.3,.58,.12));
   c=mix(vec3(l),c,.89);
@@ -277,4 +247,3 @@ void main(){
   gl_FragColor=vec4(max(c*fade,vec3(0.)),1.);
 }
 `
-

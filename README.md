@@ -56,7 +56,7 @@ This game contains flashing lights, thunder, unsettling sounds, pursuit and refe
 
 ## 原始碼與測試
 
-開發版使用 Three.js、WebGL 2、Web Audio 和 esbuild。校園模型、印刷品、紋理、雨滴、動態燈光和環境音都由程式建立。廣播素材由本機中文語音合成，再經濾波、失真、空間定位與殘響處理。遊玩時不需要麥克風或線上語音服務。
+開發版使用 Three.js、WebGL 2、Web Audio，並建立在 [web-fps-engine](https://github.com/Ark2000/web-fps-engine) 之上（渲染迴圈、HDR 光暈、半解析度 AO、動態解析度、背景執行緒烘焙與 IndexedDB 快取、空間查詢、語音解碼、存檔與 WebGL 失效復原）。校園模型、印刷品、紋理、雨滴、動態燈光和環境音都由程式建立。廣播素材由本機中文語音合成，再經濾波、失真、空間定位與殘響處理。遊玩時不需要麥克風或線上語音服務。
 
 原始碼位於專案根目錄，壓縮版另放在 `source/`。只有重新編譯才需要 Node.js 和套件。以下指令在含有 `package.json` 的資料夾執行，Windows PowerShell 可用 `npm.cmd`。
 
@@ -67,10 +67,11 @@ npm start
 ```
 
 - `npm test` 直接生成校舍的實際網格與碰撞體，檢查可達性、機關、追蹤與分支。此步驟以空白繪圖表面取代瀏覽器的 Canvas。
-- `npm run build` 重建離線版。 `npm run verify` 會串聯測試、建置與內嵌資源核對。
+- `npm run build` 以 `wfe build` 重建離線版 `index.html`（字型依原始碼用字裁切、語音內嵌為惰性資源、產生含雜湊的嚴格 CSP），並另建測試版 `checks/test.html`。 `npm run verify` 會串聯測試、建置與內嵌資源核對。
+- `npm run qa` 以無頭 Chrome 跑 `wfe qa offline`（斷網、停用儲存）與 `wfe qa contextloss`（強制 WebGL 失效後比對畫面）。
 - Windows 可在驗證後執行 `powershell.exe -NoProfile -File tools/package.ps1`，打包成含有遊戲與原始碼的 ZIP，並逐檔比對 SHA-256。
 - `npm start` 可選用，預設只在本機的 4173 連接埠提供正式版。可用環境變數 `PORT` 調整。
-- `npm run test:build` 和 `node tools/serve.mjs --test` 可啟用測試版。以瀏覽器開啟 `http://127.0.0.1:4173/test`，在主畫面的主控台執行下列指令。測試使用獨立的存檔鍵，正式版未包含這些入口。
+- `npm run test:build` 和 `node tools/serve.mjs --test` 可啟用測試版（`npm run build` 也會一併產生）。以瀏覽器開啟 `http://127.0.0.1:4173/test`，在主畫面的主控台執行下列指令。測試使用獨立的存檔鍵，正式版未包含這些入口。
 
 ```js
 inspectSchool()
@@ -89,5 +90,5 @@ qa.full('erase', 65281, true, true, false)
 
 ## Credits
 
-Three.js is distributed under the MIT License. Noto Serif TC and LXGW WenKai TC are distributed under the SIL Open Font License. The license texts and copyright notices are embedded at the end of the HTML file. The campus, characters and events are fictional.
+Three.js and web-fps-engine are distributed under the MIT License. Noto Serif TC and LXGW WenKai TC are distributed under the SIL Open Font License. The license texts and copyright notices are embedded at the end of the HTML file. The campus, characters and events are fictional.
 

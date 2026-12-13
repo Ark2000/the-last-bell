@@ -1,3 +1,4 @@
+import {SaveStore} from 'web-fps-engine'
 import {spawn,clamp,area,names,dist3} from './space.js'
 import {documents,lines,melody,combination,circuit,trace,rotateWire} from './story.js'
 import {doorIsLocked} from './director.js'
@@ -20,11 +21,17 @@ export function loadOptions(data){
   if(data.lang===1)o.lang=1
   return o
 }
+// Saves go through the engine's SaveStore under the same keys as before. Version 1 wraps the data in a
+// small envelope; pre-migration saves (plain JSON, read as version 0) load unchanged. Storage is resolved
+// on every call, so a page that loses or regains storage (sandboxed iframes, privacy modes) degrades to a
+// memory slot instead of throwing.
+const storage={getItem:k=>localStorage.getItem(k),setItem:(k,v)=>localStorage.setItem(k,v),removeItem:k=>localStorage.removeItem?.(k)}
+const slot=key=>new SaveStore(key,1,{0:data=>data},{storage})
 export function recall(key=saveKey){
-  try{return JSON.parse(localStorage.getItem(key))||null}catch{return null}
+  try{return slot(key).load()??null}catch{return null}
 }
 export function store(key,value){
-  try{localStorage.setItem(key,JSON.stringify(value));return true}catch{return false}
+  try{return slot(key).save(value)}catch{return false}
 }
 export function fresh(seed=(Math.random()*0x7ffffffe)|0){
   const plane=circuit(seed)

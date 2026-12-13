@@ -1,14 +1,7 @@
-export const clamp=(v,lo=0,hi=1)=>Math.max(lo,Math.min(hi,v))
-export const mix=(a,b,f)=>a+(b-a)*f
-export const ease=t=>t*t*(3-2*t)
-export function random(seed=1949){
-  let s=seed|0
-  const f=()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return ((t^t>>>14)>>>0)/4294967296}
-  f.range=(lo,hi)=>lo+(hi-lo)*f()
-  f.int=(lo,hi)=>Math.floor(f.range(lo,hi+1))
-  f.pick=a=>a[Math.floor(f()*a.length)]
-  return f
-}
+import {SpatialWorld,MASK_ALL} from 'web-fps-engine'
+import {NavGraph} from 'web-fps-engine/ai'
+import {clamp,mix,ease,random} from './prng.js'
+export {clamp,mix,ease,random}
 export const distance=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z)
 export const dist3=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z,a.y-b.y)
 export const height=4
@@ -43,20 +36,20 @@ export function ground(x,z,old){
 }
 export const spawn=()=>({x:.862,y:4,z:-4.527,yaw:Math.PI*.5,pitch:-.08})
 // A uniform broad phase is shared by movement, visibility, selection, and the listener.
+// The grid itself is the engine's SpatialWorld (2 m cells, same bucket order as before); Bell keeps its own
+// narrow phase so doors, slabs, glass and the step rules behave exactly as they always have.
 export class Space{
   constructor(){
-    this.solids=[];this.doors=[];this.uses=[];this.cells=new Map;this.switches={}
-    this.tick=0
+    this.world=new SpatialWorld({cell:2})
+    this.solids=[];this.doors=[];this.uses=[];this.switches={}
+    this.tick=0;this.seen=new Uint32Array(1024);this.found=new Int32Array(1024)
   }
   block(x,y,z,w,h,d,extra={}){
     const b={x,y,z,w,h,d,minX:x-w*.5,maxX:x+w*.5,minY:y-h*.5,maxY:y+h*.5,minZ:z-d*.5,maxZ:z+d*.5,...extra}
+    // Collider ids are dense and match the solids index.
+    b.cid=this.world.addBox({x,y,z,w,h,d,mask:MASK_ALL})
     this.solids.push(b)
-    for(let i=Math.floor(b.minX/2);i<=Math.floor(b.maxX/2);i++)
-      for(let j=Math.floor(b.minZ/2);j<=Math.floor(b.maxZ/2);j++){
-        const k=i*1000+j
-        if(!this.cells.has(k))this.cells.set(k,[])
-        this.cells.get(k).push(b)
-      }
+    if(this.seen.length<this.solids.length){const g=new Uint32Array(this.seen.length*2);g.set(this.seen);this.seen=g}
     return b
   }
   interact(id,x,y,z,r=.25,opts={}){
@@ -81,18 +74,16 @@ export class Space{
       d.solid.minX=d.x-.77+(d.sign>0?1.54*f:0)
       d.solid.maxX=d.x+.77-(d.sign<0?1.54*f:0)
       if(d.visual)d.visual.position.x=d.sign*1.54*f
+      this.world.updateAABB(d.solid.cid,d.solid.minX,d.solid.maxX,d.solid.minZ,d.solid.maxZ)
     }
   }
   blocked(x,y,z,r=.24,nav=false,ignore){
-    const k=++this.tick
-    for(let i=Math.floor((x-r)/2);i<=Math.floor((x+r)/2);i++)for(let j=Math.floor((z-r)/2);j<=Math.floor((z+r)/2);j++){
-      const cell=this.cells.get(i*1000+j);if(!cell)continue
-      for(const b of cell){
-        if(b.last===k)continue;b.last=k
-        if(b.disabled||b===ignore||b.minY>=y+1.73||b.maxY<=y+.125||(nav&&b.door))continue
-        const dx=Math.max(0,x-b.maxX,b.minX-x),dz=Math.max(0,z-b.maxZ,b.minZ-z)
-        if(dx*dx+dz*dz<r*r)return b
-      }
+    const ids=this.found,n=this.world.query(x,z,r,MASK_ALL,ids),solids=this.solids
+    for(let q=0;q<n;q++){
+      const b=solids[ids[q]]
+      if(b.disabled||b===ignore||b.minY>=y+1.73||b.maxY<=y+.125||(nav&&b.door))continue
+      const dx=Math.max(0,x-b.maxX,b.minX-x),dz=Math.max(0,z-b.maxZ,b.minZ-z)
+      if(dx*dx+dz*dz<r*r)return b
     }
     return null
   }
@@ -110,20 +101,20 @@ export class Space{
   clear(a,b,skip=null,forSight=false){
     const dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z
     const n=Math.ceil(Math.max(Math.abs(dx),Math.abs(dz))*.95)+1
-    const k=++this.tick
+    const k=++this.tick,ids=this.found,seen=this.seen,solids=this.solids
+    const ix=1/(dx||1e-8),iy=1/(dy||1e-8),iz=1/(dz||1e-8),len=Math.hypot(dx,dy,dz)
     for(let s=0;s<=n;s++){
       const x=a.x+dx*s/n,z=a.z+dz*s/n
-      for(let i=Math.floor((x-.52)/2);i<=Math.floor((x+.52)/2);i++)
-      for(let j=Math.floor((z-.52)/2);j<=Math.floor((z+.52)/2);j++){
-        const cell=this.cells.get(i*1000+j);if(!cell)continue
-        for(const o of cell){
-          if(o.last===k)continue;o.last=k
-          if(o.disabled||o===skip||o.noRay||(forSight&&o.glass))continue
-          const ix=1/(dx||1e-8),iy=1/(dy||1e-8),iz=1/(dz||1e-8)
-          const tx=(o.minX-a.x)*ix,ux=(o.maxX-a.x)*ix,ty=(o.minY-a.y)*iy,uy=(o.maxY-a.y)*iy,tz=(o.minZ-a.z)*iz,uz=(o.maxZ-a.z)*iz
-          const t=Math.max(0,Math.min(tx,ux),Math.min(ty,uy),Math.min(tz,uz)),u=Math.min(1,Math.max(tx,ux),Math.max(ty,uy),Math.max(tz,uz))
-          if(t<u&&t<.998&&((1-t)*Math.hypot(dx,dy,dz)>(forSight?.03:.22)))return false
-        }
+      // Samples are < 1.053 m apart, so ±0.56 boxes cover the whole segment.
+      const m=this.world.query(x,z,.56,MASK_ALL,ids)
+      for(let q=0;q<m;q++){
+        const id=ids[q]
+        if(seen[id]===k)continue;seen[id]=k
+        const o=solids[id]
+        if(o.disabled||o===skip||o.noRay||(forSight&&o.glass))continue
+        const tx=(o.minX-a.x)*ix,ux=(o.maxX-a.x)*ix,ty=(o.minY-a.y)*iy,uy=(o.maxY-a.y)*iy,tz=(o.minZ-a.z)*iz,uz=(o.maxZ-a.z)*iz
+        const t=Math.max(0,Math.min(tx,ux),Math.min(ty,uy),Math.min(tz,uz)),u=Math.min(1,Math.max(tx,ux),Math.max(ty,uy),Math.max(tz,uz))
+        if(t<u&&t<.998&&((1-t)*len>(forSight?.03:.22)))return false
       }
     }
     if((a.y-4)*(b.y-4)<0&&Math.abs(dy)>.3){
@@ -158,10 +149,25 @@ export class Space{
 
 // Grid samples are linked at the back of both switchback stairs. The two floors
 // share coordinates but do not share graph nodes except on the landing.
-export class Navigation{
+// Nodes are discovered lazily and registered in the engine's NavGraph (ids, neighbour ids, costs), so
+// engine tools (nearest, route, Senses) see the explored graph. Bell's own route keeps its snapping and the
+// stair-aware heuristic, on typed-array scratch with generation stamps: no Map/Set per query.
+export class Navigation extends NavGraph{
   constructor(space){
-    this.space=space;this.nodes=new Map()
+    super()
+    this.space=space;this.grid=new Map()
     this.step=.4
+    this.cap=0;this.stamp=0;this.heapN=new Int32Array(1024);this.heapW=new Float64Array(1024)
+    this.grow(1024)
+  }
+  grow(n){
+    if(n<=this.cap)return
+    const cap=Math.max(n,this.cap*2),old=this
+    const re=(T,src)=>{const a=new T(cap);if(src)a.set(src);return a}
+    this.cost=re(Float64Array,old.cost);this.costStamp=re(Uint32Array,old.costStamp)
+    this.parent=re(Int32Array,old.parent);this.parentStamp=re(Uint32Array,old.parentStamp)
+    this.doneStamp=re(Uint32Array,old.doneStamp)
+    this.cap=cap
   }
   node(i,j,f){
     const x=i*this.step,z=j*this.step
@@ -169,10 +175,16 @@ export class Navigation{
     const stair=Math.abs(x)>30&&z<-.6
     if(stair)f=Math.abs(x)<33?0:1
     const k=100000*f+(i+100)*300+j+30
-    if(this.nodes.has(k))return this.nodes.get(k)
+    const hit=this.grid.get(k)
+    if(hit!==undefined)return hit
     const y=ground(x,z,f*4)
-    const node=this.space.blocked(x,y,z,.237,true)?null:{x,y,z,i,j,f,k}
-    this.nodes.set(k,node)
+    let node=null
+    if(!this.space.blocked(x,y,z,.237,true)){
+      const id=this.addNode(x,y,z)
+      node=this.nodes[id];node.i=i;node.j=j;node.f=f;node.k=k;node.links=null
+      this.grow(id+1)
+    }
+    this.grid.set(k,node)
     return node
   }
   snap(p){
@@ -200,58 +212,68 @@ export class Navigation{
       if(i&&j&&(!this.node(a.i+i,a.j,a.f)||!this.node(a.i,a.j+j,a.f)))continue
       links.push(b)
     }
+    for(const b of links){a.neighbors.push(b.id);a.costs.push(dist3(a,b))}
     return a.links=links
   }
   route(p,q,canEnter=()=>true){
     const a=this.snap(p),b=this.snap(q)
     if(!a||!b)return []
-    const heap=[],cost=new Map([[a.k,0]]),parent=new Map()
-    function push(n,weight){
-      let i=heap.length
-      while(i>0&&heap[(i-1)>>1].weight>weight){
-        heap[i]=heap[(i-1)>>1];i=(i-1)>>1
+    // Scratch arrays are re-read through `this`: neighbors() can discover nodes and grow them mid-search.
+    const st=++this.stamp
+    let heapN=this.heapN,heapW=this.heapW,size=0,done=0
+    const push=(id,weight)=>{
+      if(size===heapN.length){
+        const n=new Int32Array(size*2),w=new Float64Array(size*2);n.set(heapN);w.set(heapW)
+        heapN=this.heapN=n;heapW=this.heapW=w
       }
-      heap[i]={n,weight}
+      let i=size++
+      while(i>0&&heapW[(i-1)>>1]>weight){heapN[i]=heapN[(i-1)>>1];heapW[i]=heapW[(i-1)>>1];i=(i-1)>>1}
+      heapN[i]=id;heapW[i]=weight
     }
-    function pop(){
-      const first=heap[0],tail=heap.pop()
-      if(heap.length){
+    const pop=()=>{
+      const first=heapN[0],tailN=heapN[size-1],tailW=heapW[size-1]
+      size--
+      if(size){
         let i=0
-        while(2*i+1<heap.length){
+        while(2*i+1<size){
           let j=2*i+1
-          if(j+1<heap.length&&heap[j+1].weight<heap[j].weight)j++
-          if(heap[j].weight>=tail.weight)break
-          heap[i]=heap[j];i=j
+          if(j+1<size&&heapW[j+1]<heapW[j])j++
+          if(heapW[j]>=tailW)break
+          heapN[i]=heapN[j];heapW[i]=heapW[j];i=j
         }
-        heap[i]=tail
+        heapN[i]=tailN;heapW[i]=tailW
       }
-      return first.n
+      return first
     }
-    push(a,0)
-    const done=new Set()
-    while(heap.length&&done.size<24000){
-      const cur=pop()
-      if(cur.k===b.k){
+    const nodes=this.nodes
+    this.cost[a.id]=0;this.costStamp[a.id]=st
+    push(a.id,0)
+    while(size&&done<24000){
+      const cur=nodes[pop()]
+      if(cur.id===b.id){
         const path=[b]
-        while(parent.has(path[0].k))path.unshift(parent.get(path[0].k))
-        return path
+        const parent=this.parent,parentStamp=this.parentStamp
+        for(let id=b.id;parentStamp[id]===st;id=parent[id])path.push(nodes[parent[id]])
+        return path.reverse()
       }
-      if(done.has(cur.k))continue
-      done.add(cur.k)
-      for(const next of this.neighbors(cur)){
-        if(done.has(next.k)||!canEnter(next))continue
-        const w=cost.get(cur.k)+dist3(cur,next)
-        if(w>=(cost.get(next.k)??Infinity))continue
-        parent.set(next.k,cur);cost.set(next.k,w)
+      if(this.doneStamp[cur.id]===st)continue
+      this.doneStamp[cur.id]=st;done++
+      const links=this.neighbors(cur)
+      for(let l=0;l<links.length;l++){
+        const next=links[l],id=next.id
+        // neighbors() may have discovered nodes and grown the scratch arrays.
+        if(this.doneStamp[id]===st||!canEnter(next))continue
+        const w=this.cost[cur.id]+dist3(cur,next)
+        if(this.costStamp[id]===st&&w>=this.cost[id])continue
+        this.parent[id]=cur.id;this.parentStamp[id]=st;this.cost[id]=w;this.costStamp[id]=st
         let h=dist3(next,b)
         if(Math.abs(next.y-b.y)>3.7){
           const xx=(next.x+b.x>=0?1:-1)*33
           h=Math.hypot(next.x-xx,next.z)+Math.hypot(b.x-xx,b.z)+12
         }
-        push(next,w+h*1.045)
+        push(id,w+h*1.045)
       }
     }
     return []
   }
 }
-

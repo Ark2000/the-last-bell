@@ -1,4 +1,7 @@
-import {Art} from './art.js'
+import {Engine,AssetManager,I18n,OverlayManager} from 'web-fps-engine'
+import {installProbe,probeReady} from 'web-fps-engine/qa'
+import {Art,bakeTiles} from './art.js'
+import bakeJobs from './bakes.js'
 import {V} from './geometry.js'
 import {View} from './renderer.js'
 import {School} from './world.js'
@@ -27,7 +30,12 @@ export class Game{
     this.run=fresh(this.saved?.seed)
     this.player=this.run.player
     this.dir=V();this.time=0;this.clock=0
-    this.audio=new Sound(this.options)
+    // Payload (voices as inert asset blocks, decoded off-thread) + BakeHost (worker pool, IndexedDB cache,
+    // sliced main-thread fallback running the same generators).
+    this.assets=new AssetManager({bake:{fallback:bakeJobs},pcmBudgetMB:24})
+    this.i18n=new I18n({langs:['zh','en'],lang:this.options.lang?'en':'zh',detect:false})
+    this.overlays=new OverlayManager({onPointer:want=>{if(!want)this.release()}})
+    this.audio=new Sound(this.options,this.assets)
     this.ui=new UI(this)
     this.keys=new Set()
     this.touchSprint=false;this.stickX=0;this.stickY=0
@@ -37,28 +45,53 @@ export class Game{
     this.touchAim=new Map();this.pointerWish=false
     this.noCapture=!el.requestPointerLock||(self!==top&&window.origin==='null')
     this.overlayClock=0;this.acc=0
+    this._state={time:0,fade:1,flash:0,fear:0,lightning:0,blackout:1}
+    this._menuState={time:0,fade:1,lightning:0}
   }
   async build(){
+    const engine=this.engine=await Engine.create({canvas:el,antialias:false,powerPreference:'high-performance'})
+    if(__TEST__)installProbe({engine,assets:this.assets,audio:this.audio})
+    // Material tiles bake in the worker pool while fonts load and the school geometry is assembled.
+    const host=this.assets.bakes,tiles=bakeTiles(host)
     await Promise.all(['Ming','Pen'].map(name=>document.fonts.load('32px '+name,'末班鐘聲霧川高中')))
     await new Promise(requestAnimationFrame)
     const a=this.art=new Art()
-    const v=this.view=new View(el,a,this.options)
+    const v=this.view=new View(engine,a,this.options,host)
+    v.rebakeTiles=()=>bakeTiles(host)
     this.camera=v.camera
     this.world=new School(v,a,this.run.seed)
     this.space=this.world.space
     this.interact=interactions(this)
     this.world.reset(this.run)
+    await a.drain()
+    engine.mark('labels-painted')
+    a.setTiles(await tiles);a.releaseTiles=true
+    await v.contactReady
+    engine.mark('bakes-done')
+    // Compile every scene program ahead of the first frame (parallel where KHR_parallel_shader_compile exists).
+    this.drawMenu(0,true)
+    await engine.compile(v.scene,v.camera)
     this.bind()
     if(__TEST__){
       window.game=this;window.inspectSchool=()=>inspect(this.world);window.qa=QA(this)
       window.runJourney=options=>(window.live=journey(this,window.qa,options)).status()
+      if(window.__wfe)window.__wfe.game=window.qa
     }
     this.ui.ready()
     this.prev=performance.now()
     this.drawMenu(0)
-    requestAnimationFrame(t=>this.frame(t))
+    engine.add({update:()=>this.frame(performance.now()),resize:()=>this.view.resize(),restore:()=>this.restoreGPU()})
+    engine.start()
+    probeReady()
   }
-  tr(zh,en){return this.options.lang?en:zh}
+  async restoreGPU(){
+    await this.view.restoreGPU()
+    if(this.mode==='menu')this.drawMenu(0)
+  }
+  tr(zh,en){
+    this.i18n.lang=this.options.lang?'en':'zh'
+    return this.i18n.pick(zh,en)
+  }
   dropKeys(){
     this.keys.clear();this.stickX=this.stickY=this.vx=this.vz=0;this.drag=null
     this.touchAim.clear();this.stickId=null
@@ -222,7 +255,8 @@ export class Game{
   voiceActive(){return !!this.sounds.length||this.speaking>0}
   say(id,pos=null,delay=0,replace=false){
     if(replace){this.sounds=[];this.speaking=0;this.caption='';this.audio.stopVoice()}
-    this.sounds.push({id,pos,delay})
+    this.sounds.push({id,pos,delay,hold:0})
+    this.audio.want(id)
   }
   speech(dt){
     if(this.speaking>0){
@@ -233,6 +267,8 @@ export class Game{
     if(!this.sounds.length)return
     const q=this.sounds[0]
     if((q.delay-=dt)>0)return
+    // A recording still decoding off-thread may hold its line briefly; captions never wait long.
+    if(this.audio.pending(q.id)&&(q.hold+=dt)<1.5)return
     this.sounds.shift()
     let p=q.pos
     if(!p)p=radioSpots.reduce((a,b)=>dist3(a,this.player)<dist3(b,this.player)?a:b)
@@ -279,14 +315,9 @@ export class Game{
     p.yaw-=dx*k;p.pitch=clamp(p.pitch-dy*k,-1.445,1.445)
   }
   bind(){
-    addEventListener('resize',()=>this.view.resize())
-    el.addEventListener('webglcontextlost',e=>{
-      e.preventDefault()
+    // Resize, context loss/restore and the frame loop are owned by the engine (see build()).
+    el.addEventListener('webglcontextlost',()=>{
       if(this.mode==='play'&&!this.leaving)this.ui.open('pause')
-    })
-    el.addEventListener('webglcontextrestored',()=>{
-      this.view.resize();this.view.bake()
-      if(this.mode==='menu')this.drawMenu(0)
     })
     addEventListener('contextmenu',e=>{if(this.mode==='play')e.preventDefault()})
     addEventListener('blur',()=>{
@@ -409,9 +440,9 @@ export class Game{
     const v=(this.sprinting?3.79:2.224)/n
     this.vx=smooth(this.vx,(-sin*f+cos*x)*v,17.66,dt)
     this.vz=smooth(this.vz,(-cos*f-sin*x)*v,17.66,dt)
-    const from={x:p.x,z:p.z}
+    const fromX=p.x,fromZ=p.z
     if(!this.transition)this.space.move(p,this.vx*dt,this.vz*dt,.23)
-    const len=distance(from,p)
+    const len=Math.hypot(p.x-fromX,p.z-fromZ)
     this.walked+=len;this.run.distance+=len
     this.stride+=len*(this.sprinting?4.244:4.852)
     this.bob=smooth(this.bob,clamp(len/(dt||.01)/2.613),11,dt)
@@ -484,17 +515,21 @@ export class Game{
     this.jolt=Math.max(0,this.jolt-dt)
     const flash=this.run.flash&&!this.leaving?(1-this.jolt*.869):0
     const blackout=d.blink&&!this.options.steady?.297:1
-    return {time:t,fade,flash,fear:this.fear,lightning:Math.max(storm,glare),blackout}
+    const st=this._state
+    st.time=t;st.fade=fade;st.flash=flash;st.fear=this.fear;st.lightning=Math.max(storm,glare);st.blackout=blackout
+    return st
   }
   update(dt){
     this.time+=dt
     this.speech(dt)
-    const still=[]
-    for(const q of this.callbacks.splice(0)){
-      if(q.t<=this.time)q.fn()
-      else still.push(q)
+    // Fire due callbacks in place (no per-frame arrays). Callbacks queued while firing wait for the next frame.
+    const cbs=this.callbacks,n=cbs.length
+    if(n){
+      let w=0
+      for(let i=0;i<n;i++){const q=cbs[i];if(q.t<=this.time)q.fn();else cbs[w++]=q}
+      if(this.callbacks===cbs){const added=cbs.length-n;if(added)cbs.copyWithin(w,n);cbs.length=w+added}
+      else{cbs.length=w;this.callbacks.push(...cbs)}
     }
-    this.callbacks.push(...still)
     if(this.mode!=='play')return
     this.movement(dt)
     this.world.update(this,dt)
@@ -508,7 +543,9 @@ export class Game{
     if(this.autosave<=0&&!this.transition&&!this.leaving){this.checkpoint();this.autosave=8.249}
     this.ui.update(dt)
   }
-  drawMenu(dt){
+  drawMenu(dt,prepare=false){
+    // QA (test builds): hold the title scene still so golden-image checks compare like with like.
+    if(__TEST__&&this.freezeMenu)dt=0
     this.menuT+=dt;this.time=this.menuT
     const v=this.view,cam=this.camera,t=this.menuT
     const a=cam.aspect
@@ -523,10 +560,13 @@ export class Game{
       this.world.figure.pose({x:8.822,y:4,z:1.836},Math.PI*.513,t,dt,0,true)
     }else this.world.figure.hide()
     const flick=this.options.steady?0:Math.max(0,1-Math.abs(phase-23.4)*4.965,1-Math.abs(phase-40.9)*5.051)
-    v.render({time:t,fade:1,lightning:flick*.412})
+    if(prepare)return
+    const st=this._menuState
+    st.time=t;st.lightning=flick*.412
+    v.render(st)
   }
   frame(t){
-    if(__TEST__&&this.testHold){this.prev=t;requestAnimationFrame(s=>this.frame(s));return}
+    if(__TEST__&&this.testHold){this.prev=t;return}
     const elapsed=(t-this.prev)/1000
     this.prev=t;this.clock+=elapsed
     const dt=Math.max(.0001,Math.min(.097,elapsed))
@@ -546,7 +586,6 @@ export class Game{
         this.acc=0
       }
     }
-    requestAnimationFrame(stamp=>this.frame(stamp))
   }
 }
 const game=new Game()

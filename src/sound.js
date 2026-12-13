@@ -1,3 +1,4 @@
+import {AudioEngine} from 'web-fps-engine'
 import {clamp,mix,random,area,distance,dist3} from './space.js'
 const PITCH=[261.626,293.665,329.628,349.228,391.995,440,493.883]
 const pos=(node,p)=>{node.positionX.value=p.x;node.positionY.value=p.y;node.positionZ.value=p.z}
@@ -5,18 +6,21 @@ const aim=(p,t,ctx,dt=.16)=>p.setTargetAtTime(t,ctx.currentTime,dt)
 const VOLUMES={opening:.35,here:.63,forget:.53,behind:.31,wait:.35}
 
 export class Sound{
-  constructor(options){
-    this.opts=options
+  // assets: web-fps-engine AssetManager holding the voice recordings as lazy payload blocks.
+  constructor(options,assets=null){
+    this.opts=options;this.assets=assets
+    this.loading=new Map();this.recent=[]
     this.r=random(31139)
     this.remote=[];this.voice={};this.active=new Set();this.elapsed=0;this.idle=0
     this.rainLevel=.09;this.duck=1;this.buzzTimer=0;this.bellTime=0;this.pulse=0
   }
   start(){
-    if(this.ctx){this.ctx.resume().catch(()=>{});return}
-    const Audio=window.AudioContext||window.webkitAudioContext
-    if(!Audio)return
-    const c=this.ctx=new Audio({latencyHint:'interactive'})
-    c.resume().catch(()=>{})
+    if(this.ctx){this.engine.resume();void this.engine.unlock();return}
+    if(!(window.AudioContext||window.webkitAudioContext))return
+    // The engine owns the context lifecycle (gesture unlock, user suspend). Bell keeps its own mix graph.
+    this.engine=new AudioEngine({pauseOnHidden:false,panning:'equalpower'})
+    const c=this.ctx=this.engine.ctx
+    void this.engine.unlock()
     const comp=c.createDynamicsCompressor()
     comp.threshold.value=-15;comp.knee.value=19;comp.ratio.value=4.6;comp.attack.value=.005;comp.release.value=.19
     comp.connect(c.destination)
@@ -60,15 +64,29 @@ export class Sound{
     this.motor=this.oscLoop(58.4,0,'sine',this.fanPan)
     this.drone=this.gain(.001,this.bed)
     for(const hz of [48.987,49.47,73.36,98.19])this.oscLoop(hz,.11,'sine',this.drone)
-    this.voiceReady=Promise.all(Object.entries(window.VOICES||{}).map(async ([name,data])=>{
-      try{
-        const arr=Uint8Array.from(atob(data),ch=>ch.charCodeAt(0))
-        this.voice[name]=await c.decodeAudioData(arr.buffer)
-      }catch{ /* Subtitles carry every recording. */ }
-    }))
+    // Recordings decode on demand (Game.say asks ahead of time); the tape loop is wanted by the radio puzzle.
+    this.want('roll')
   }
+  // Decode one recording from the payload Blob. Only a handful of PCM buffers stay referenced here; the
+  // AssetManager keeps the compressed bytes and its own LRU of decoded PCM.
+  want(id){
+    if(this.voice[id])return Promise.resolve(this.voice[id])
+    if(!this.ctx||!this.assets||!this.assets.payload.has('voice/'+id))return null
+    let p=this.loading.get(id)
+    if(!p){
+      p=this.assets.audio('voice/'+id,this.ctx).then(buf=>{
+        this.voice[id]=buf
+        this.recent=this.recent.filter(v=>v!==id);this.recent.push(id)
+        while(this.recent.length>8){const old=this.recent.shift();if(old!=='roll'&&old!==this.spoken?.id)delete this.voice[old]}
+        return buf
+      },()=>null/* Subtitles carry every recording. */).finally(()=>this.loading.delete(id))
+      this.loading.set(id,p)
+    }
+    return p
+  }
+  pending(id){return this.loading.has(id)}
   setVolume(){if(this.master)aim(this.master.gain,this.opts.volume,this.ctx,.041)}
-  suspend(){if(this.ctx)this.ctx.suspend().catch(()=>{})}
+  suspend(){if(this.engine)this.engine.suspend()}
   gain(value,dst){
     const g=this.ctx.createGain();g.gain.value=value;if(dst)g.connect(dst);return g
   }
@@ -288,6 +306,7 @@ export class Sound{
   }
   replay(id,finished){
     const c=this.ctx,buf=this.voice[id]
+    if(c&&!buf){const p=this.want(id);if(p){p.then(b=>{if(b)this.replay(id,finished)});return true}}
     if(!c||!buf)return
     this.stopReplay()
     this.start()
@@ -307,6 +326,7 @@ export class Sound{
   }
   announce(id,p=null,offset=0){
     const c=this.ctx,buf=this.voice[id]
+    if(c&&!buf)this.want(id)
     if(!c||!buf)return 4.5
     const radio=['power','first','phone','name','edit','roll','forget'].includes(id)
     const rate=['edit','roll','name'].includes(id)?.985:radio?.932:['behind','wait','count'].includes(id)?.828:.968

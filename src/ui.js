@@ -148,7 +148,7 @@ export class UI{
   }
   menu(){
     const g=this.g,t=(a,b)=>this.t(a,b)
-    g.mode='menu';g.release();this.overlay.hidden=true;this.hud.hidden=true;$('#end').hidden=true
+    g.mode='menu';g.overlays.clear();g.release();this.overlay.hidden=true;this.hud.hidden=true;$('#end').hidden=true
     this.home.hidden=false;this.home.inert=false;this.home.classList.remove('covered')
     document.documentElement.lang=this.lang?'en':'zh-Hant-TW'
     $('#date').textContent=t('臺灣　・　民國九十二年','TAIWAN     ·     2003')
@@ -166,6 +166,7 @@ export class UI{
     list.forEach((el,i)=>el.classList.toggle('selected',i===this.selected))
   }
   playing(){
+    this.g.overlays.clear()
     this.g.audio.stopReplay()
     this.home.hidden=true;this.hud.hidden=false;this.overlay.hidden=true
     this.panel.innerHTML='';$('#end').hidden=true
@@ -188,7 +189,7 @@ export class UI{
     }
     if(mode==='pause'||(mode==='controls'||mode==='settings')&&this.previous==='pause')g.audio.suspend()
     else if(before==='play'||before==='pause'&&mode==='journal')g.audio.holdVoice()
-    g.mode=mode;g.release();g.dropKeys()
+    g.mode=mode;g.overlays.push(mode,{data:params});g.release();g.dropKeys()
     this.overlay.hidden=false;this.hud.hidden=true
     this.home.classList.toggle('covered',true);this.home.inert=true
     this.overlay.dataset.mode=mode
