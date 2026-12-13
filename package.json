@@ -1,0 +1,26 @@
+{
+  "name": "the-last-bell",
+  "version": "1.0.0",
+  "description": "末班鐘聲 • An offline first-person ghost story at Wuchuan High School.",
+  "private": true,
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "start": "node tools/serve.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "verify": "npm test && npm run build && node tools/verify.mjs",
+    "test:build": "node tools/build.mjs --test",
+    "test:offline": "npm run build && node tests/offline.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "UNLICENSED",
+  "type": "module",
+  "dependencies": {
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "@fontsource/lxgw-wenkai-tc": "^5.3.2",
+    "@fontsource/noto-serif-tc": "^5.3.2",
+    "esbuild": "^0.25.11"
+  }
+}
